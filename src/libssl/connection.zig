@@ -806,6 +806,303 @@ fn reasonError(packed_error: u32) ?HandshakeError {
     };
 }
 
+// A session over the caller's buffers
+
+/// A TLS session for code that moves the ciphertext itself, an event loop
+/// say. Nothing in it waits. The caller receives into `inputSpace` and
+/// says how much came with `received`, calls `handshake` until it is done,
+/// then `read` and `write`, and sends what `pendingOutput` holds, saying
+/// how much went with `sent`. Any call may leave something to send, an
+/// alert for a failure included.
+///
+/// It runs on the same libssl object and callbacks as `Connection`, with
+/// the caller's buffers as the transport's: libssl reads ciphertext
+/// straight from the input buffer, and writes it straight into the output
+/// buffer's free space. What does not fit there waits in a memory BIO,
+/// which `pendingOutput` moves over as room is made.
+///
+/// One thread at a time. A session must not move once it is made.
+pub const Session = struct {
+    conn: Connection,
+    /// The caller's input buffer as a reader that never fills itself:
+    /// `received` moves its end.
+    input: Io.Reader,
+    /// The caller's output buffer as a writer that never drains itself:
+    /// `sent` takes from its start.
+    output: Io.Writer,
+    /// The configuration, which the callbacks read during the handshake.
+    /// What it points to must outlive the handshake.
+    options: union(enum) { client: config.Client, server: config.Server },
+    handshake_done: bool = false,
+
+    /// What a read or a write fails with. Every one of them ends the
+    /// session.
+    pub const Error = Failure;
+
+    /// The most one `write` takes: a record's worth.
+    pub const max_write_len = max_plaintext_len;
+
+    /// Makes a client session over `input_buffer` and `output_buffer`, at
+    /// least `input_buffer_len` and `output_buffer_len` long. Both stay
+    /// the caller's.
+    pub fn initClient(s: *Session, input_buffer: []u8, output_buffer: []u8, options: config.Client) HandshakeError!void {
+        try policy.checkClient(options);
+        // A failed setup call leaves its error on this thread's queue.
+        errdefer c.ERR_clear_error();
+        s.options = .{ .client = options };
+        try s.init(input_buffer, output_buffer, options.io, .client);
+        errdefer s.conn.deinit();
+        try setUpClient(&s.conn, &s.options.client);
+    }
+
+    /// Makes a server session over `input_buffer` and `output_buffer`, at
+    /// least `input_buffer_len` and `output_buffer_len` long. Both stay
+    /// the caller's.
+    pub fn initServer(s: *Session, input_buffer: []u8, output_buffer: []u8, options: config.Server) HandshakeError!void {
+        try policy.checkServer(options);
+        // A failed setup call leaves its error on this thread's queue.
+        errdefer c.ERR_clear_error();
+        s.options = .{ .server = options };
+        try s.init(input_buffer, output_buffer, options.io, .server);
+        errdefer s.conn.deinit();
+        try setUpServer(s.conn.ssl, &s.options.server);
+    }
+
+    fn init(s: *Session, input_buffer: []u8, output_buffer: []u8, io: Io, side: proto.Side) HandshakeError!void {
+        s.input = .fixed(input_buffer);
+        s.input.end = 0;
+        s.output = .fixed(output_buffer);
+        s.handshake_done = false;
+        s.conn = try Connection.init(try globals(io), io, &s.input, &s.output, side);
+    }
+
+    /// Frees libssl's state. Sends nothing.
+    pub fn deinit(s: *Session) void {
+        if (s.conn.signing != null) {
+            s.conn.options = s.optionsRef();
+            s.conn.dropSigning();
+        }
+        s.conn.deinit();
+        s.* = undefined;
+    }
+
+    fn optionsRef(s: *Session) Options {
+        return switch (s.options) {
+            .client => |*opt| .{ .client = opt },
+            .server => |*opt| .{ .server = opt },
+        };
+    }
+
+    /// Whether the input and the output buffer hold nothing, so that they
+    /// can be swapped. libssl's own buffers may still hold something.
+    pub fn buffersEmpty(s: *Session) bool {
+        return s.input.buffered().len == 0 and s.output.end == 0;
+    }
+
+    /// Hands the session other buffers, empty ones (`&.{}`) to give the
+    /// old ones back while the connection is idle. Only while
+    /// `buffersEmpty`. A session without buffers takes no input, and what
+    /// libssl writes waits in its memory BIO until it has an output
+    /// buffer again.
+    pub fn swapBuffers(s: *Session, input_buffer: []u8, output_buffer: []u8) void {
+        std.debug.assert(s.buffersEmpty());
+        std.debug.assert(input_buffer.len == 0 or input_buffer.len >= input_buffer_len);
+        std.debug.assert(output_buffer.len == 0 or output_buffer.len >= output_buffer_len);
+        s.input.buffer = input_buffer;
+        s.input.seek = 0;
+        s.input.end = 0;
+        s.output.buffer = output_buffer;
+        s.output.end = 0;
+    }
+
+    /// Where the next ciphertext goes, after what the session holds
+    /// already. Empty when the input buffer is full, which `handshake` and
+    /// `read` empty.
+    pub fn inputSpace(s: *Session) []u8 {
+        if (s.input.seek > 0) {
+            const held = s.input.buffered();
+            std.mem.copyForwards(u8, s.input.buffer[0..held.len], held);
+            s.input.seek = 0;
+            s.input.end = held.len;
+        }
+        return s.input.buffer[s.input.end..];
+    }
+
+    /// `n` bytes came into the start of `inputSpace`.
+    pub fn received(s: *Session, n: usize) void {
+        std.debug.assert(n <= s.input.buffer.len - s.input.end);
+        s.input.end += n;
+    }
+
+    /// Runs the handshake as far as the input allows. True once it is
+    /// done, false while it needs more input. What it wrote is in
+    /// `pendingOutput` either way, and on a failure the alert for it is.
+    pub fn handshake(s: *Session) HandshakeError!bool {
+        if (s.handshake_done) return true;
+        const conn = &s.conn;
+        conn.options = s.optionsRef();
+        defer conn.options = .none;
+        while (true) {
+            switch (conn.call(.handshake, "")) {
+                .ok => {
+                    conn.dropSigning();
+                    switch (s.options) {
+                        .client => |*opt| try settleClient(conn, opt),
+                        .server => |*opt| try settleServer(conn, opt),
+                    }
+                    s.handshake_done = true;
+                    return true;
+                },
+                .want_read => return false,
+                // The signer hook runs here, and may block.
+                .want_private_key => conn.runSigner(),
+                .closed => {
+                    conn.dropSigning();
+                    return error.EndOfStream;
+                },
+                .failed => |err| {
+                    conn.ensureAlert(err);
+                    conn.dropSigning();
+                    return err;
+                },
+            }
+        }
+    }
+
+    /// Decrypts into `dest`, which is not empty. The count, or null while
+    /// it needs more input. `error.EndOfStream` once the peer's
+    /// close_notify came.
+    pub fn read(s: *Session, dest: []u8) (Error || error{EndOfStream})!?usize {
+        std.debug.assert(s.handshake_done);
+        const conn = &s.conn;
+        switch (conn.read_state) {
+            .open => {},
+            .closed => return error.EndOfStream,
+            .failed => return error.TlsConnectionFailed,
+        }
+        const len = @min(dest.len, std.math.maxInt(c_int));
+        switch (conn.call(.read, dest[0..len])) {
+            .ok => |n| return n,
+            .want_read => return null,
+            .closed => {
+                conn.read_state = .closed;
+                return error.EndOfStream;
+            },
+            // No key operation runs after the handshake.
+            .want_private_key => {
+                conn.failRead(error.TlsInternalError);
+                return error.TlsInternalError;
+            },
+            .failed => |err| {
+                const failure = asFailure(err);
+                conn.failRead(failure);
+                return failure;
+            },
+        }
+    }
+
+    /// The transport ended, and every byte it brought was read. Between
+    /// records that is a clean end, unless the options ask for
+    /// close_notify, and later reads end the stream. Inside a record it is
+    /// `error.TlsConnectionTruncated`, which gets no alert.
+    pub fn inputEnded(s: *Session) Error!void {
+        const conn = &s.conn;
+        if (conn.read_state != .open) return;
+        if (s.input.buffered().len == 0 and conn.tracker.atBoundary() and !conn.strict_close_notify) {
+            conn.read_state = .closed;
+            return;
+        }
+        conn.failRead(error.TlsConnectionTruncated);
+        return error.TlsConnectionTruncated;
+    }
+
+    /// Encrypts `bytes`, at most `max_plaintext_len` of them, behind what
+    /// waits to be sent. It takes all of them.
+    pub fn write(s: *Session, bytes: []const u8) Error!void {
+        if (bytes.len > max_plaintext_len) @panic("ztls: more than a record's worth given to one write");
+        try s.writeOp(.write, bytes);
+    }
+
+    /// Asks the peer to update its keys, updating ours. Does nothing
+    /// before TLS 1.3, which has no KeyUpdate.
+    pub fn requestKeyUpdate(s: *Session) Error!void {
+        if (s.conn.version != .tls_1_3) return;
+        try s.writeOp(.key_update, "");
+    }
+
+    /// Queues close_notify. Later writes fail. Idempotent. If the read
+    /// side failed, its alert went out instead, and this fails with its
+    /// error.
+    pub fn close(s: *Session) Error!void {
+        switch (s.conn.write_state) {
+            .open => {},
+            .closing, .closed => return,
+            .failed => return error.TlsConnectionFailed,
+        }
+        try s.writeOp(.shutdown, "");
+        s.conn.write_state = .closed;
+    }
+
+    fn writeOp(s: *Session, op: Op, bytes: []const u8) Error!void {
+        std.debug.assert(s.handshake_done);
+        const conn = &s.conn;
+        switch (conn.write_state) {
+            .open => {},
+            .closing, .closed, .failed => return error.TlsConnectionFailed,
+        }
+        if (conn.read_failure) |err| return conn.failWrite(err);
+        switch (conn.call(op, bytes)) {
+            .ok => {},
+            // None of these reads, and no key operation runs after the
+            // handshake. libssl may hold half a write now, so the
+            // direction is over.
+            .want_read, .want_private_key, .closed => return conn.failWrite(error.TlsInternalError),
+            .failed => |err| {
+                conn.ensureAlert(err);
+                return conn.failWrite(asFailure(err));
+            },
+        }
+    }
+
+    /// What is ready to send, from the start of the output buffer. A
+    /// KeyUpdate reply that a read left owing joins it here.
+    pub fn pendingOutput(s: *Session) []const u8 {
+        const conn = &s.conn;
+        if (s.handshake_done and conn.write_state == .open and conn.read_failure == null) {
+            // An empty write sends what libssl owes, and nothing else. A
+            // failure ends the write side, and the next write reports it.
+            switch (conn.call(.write, "")) {
+                .ok => {},
+                .want_read, .want_private_key, .closed => conn.write_state = .failed,
+                .failed => |err| {
+                    conn.ensureAlert(err);
+                    conn.write_state = .failed;
+                },
+            }
+        }
+        const space = s.output.unusedCapacitySlice();
+        const want = @min(c.BIO_pending(conn.spill), space.len, std.math.maxInt(c_int));
+        if (want > 0) {
+            // A memory BIO hands over what it holds.
+            if (c.BIO_read(conn.spill, space.ptr, @intCast(want)) != @as(c_int, @intCast(want))) @panic("ztls: a memory BIO failed to hand over its contents");
+            s.output.advance(want);
+        }
+        return s.output.buffered();
+    }
+
+    /// The first `n` bytes of `pendingOutput` went out.
+    pub fn sent(s: *Session, n: usize) void {
+        std.debug.assert(n <= s.output.end);
+        _ = s.output.consume(n);
+    }
+
+    /// Whether anything waits to be sent beyond what `pendingOutput` last
+    /// returned.
+    pub fn outputWaits(s: *const Session) bool {
+        return s.output.end > 0 or c.BIO_pending(s.conn.spill) > 0;
+    }
+};
+
 // Setup
 
 /// Runs the client side of a handshake over `input` and `output`.
@@ -816,6 +1113,29 @@ pub fn client(input: *Io.Reader, output: *Io.Writer, options: config.Client) Han
     const g = try globals(options.io);
     var conn = try Connection.init(g, options.io, input, output, .client);
     errdefer conn.deinit();
+    try setUpClient(&conn, &options);
+    try conn.runHandshake(.{ .client = &options });
+    try settleClient(&conn, &options);
+    return conn;
+}
+
+/// Runs the server side of a handshake over `input` and `output`.
+pub fn server(input: *Io.Reader, output: *Io.Writer, options: config.Server) HandshakeError!Connection {
+    try policy.checkServer(options);
+    // A failed setup call leaves its error on this thread's queue.
+    errdefer c.ERR_clear_error();
+    const g = try globals(options.io);
+    var conn = try Connection.init(g, options.io, input, output, .server);
+    errdefer conn.deinit();
+    try setUpServer(conn.ssl, &options);
+    try conn.runHandshake(.{ .server = &options });
+    try settleServer(&conn, &options);
+    return conn;
+}
+
+/// Configures a client's libssl object for `options`, before its
+/// handshake.
+fn setUpClient(conn: *Connection, options: *const config.Client) HandshakeError!void {
     const ssl = conn.ssl;
     c.SSL_set_connect_state(ssl);
 
@@ -845,23 +1165,18 @@ pub fn client(input: *Io.Reader, output: *Io.Writer, options: config.Client) Han
     if (options.alpn_protocols.len > 0) try setAlpn(ssl, options.gpa, options.alpn_protocols);
     // The certificate is picked when the server asks for one.
     if (options.auth != null) c.SSL_set_cert_cb(ssl, clientCertificateCallback, null);
-
-    try conn.runHandshake(.{ .client = &options });
-    conn.alpn_protocol = selectedAlpn(ssl, options.alpn_protocols);
-    conn.strict_close_notify = options.strict_close_notify;
-    try conn.finishHandshake(options.gpa, options.keep_peer_certificates);
-    return conn;
 }
 
-/// Runs the server side of a handshake over `input` and `output`.
-pub fn server(input: *Io.Reader, output: *Io.Writer, options: config.Server) HandshakeError!Connection {
-    try policy.checkServer(options);
-    // A failed setup call leaves its error on this thread's queue.
-    errdefer c.ERR_clear_error();
-    const g = try globals(options.io);
-    var conn = try Connection.init(g, options.io, input, output, .server);
-    errdefer conn.deinit();
-    const ssl = conn.ssl;
+/// Records what a client's handshake settled.
+fn settleClient(conn: *Connection, options: *const config.Client) error{OutOfMemory}!void {
+    conn.alpn_protocol = selectedAlpn(conn.ssl, options.alpn_protocols);
+    conn.strict_close_notify = options.strict_close_notify;
+    try conn.finishHandshake(options.gpa, options.keep_peer_certificates);
+}
+
+/// Configures a server's libssl object for `options`, before its
+/// handshake.
+fn setUpServer(ssl: *c.SSL, options: *const config.Server) HandshakeError!void {
     c.SSL_set_accept_state(ssl);
     // Our order of groups over the client's; the suite is chosen in
     // `selectSuiteCallback`.
@@ -880,13 +1195,15 @@ pub fn server(input: *Io.Reader, output: *Io.Writer, options: config.Server) Han
         };
         c.SSL_set_custom_verify(ssl, mode, verifyCallback);
     }
+}
 
-    try conn.runHandshake(.{ .server = &options });
+/// Records what a server's handshake settled.
+fn settleServer(conn: *Connection, options: *const config.Server) error{OutOfMemory}!void {
+    const ssl = conn.ssl;
     conn.alpn_protocol = selectedAlpn(ssl, options.alpn_protocols);
     conn.strict_close_notify = options.strict_close_notify;
     if (c.SSL_get_servername(ssl, c.TLSEXT_NAMETYPE_host_name)) |name| conn.setServerName(std.mem.span(name));
     try conn.finishHandshake(options.gpa, options.keep_peer_certificates);
-    return conn;
 }
 
 /// The versions in range, AWS-LC's TLS 1.0 to 1.3 for a null bound, and

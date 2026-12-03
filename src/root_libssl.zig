@@ -38,8 +38,13 @@ pub const client = connection.client;
 /// Runs the server side of a handshake over `input` and `output`.
 pub const server = connection.server;
 
+/// A client or server session over buffers the caller owns and moves the
+/// ciphertext of itself, for event loops. Only under `-Dimpl=libssl`.
+pub const Session = connection.Session;
+
 test {
     std.testing.refAllDecls(@This());
     _ = @import("api_test.zig");
     _ = @import("interop_test.zig");
+    _ = @import("libssl/session_test.zig");
 }
